@@ -9,12 +9,28 @@ import (
 	"html/template"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 )
 
-const chainFile = "chain.json"
+type Config struct {
+	DataDir string
+	Port    string
+}
+
+func loadConfig() Config {
+	dataDir := os.Getenv("DATA_DIR")
+	if strings.TrimSpace(dataDir) == "" {
+		dataDir = "." // ローカル実行ならカレント
+	}
+	port := os.Getenv("PORT")
+	if strings.TrimSpace(port) == "" {
+		port = "8080" // ローカルデフォルト
+	}
+	return Config{DataDir: dataDir, Port: port}
+}
 
 type Block struct {
 	Index     int    `json:"index"`
@@ -80,8 +96,21 @@ func verifyChain(chain []Block) error {
 	return nil
 }
 
-func loadChain() ([]Block, error) {
-	_, err := os.Stat(chainFile)
+func chainPath(cfg Config) string {
+	return filepath.Join(cfg.DataDir, "chain.json")
+}
+
+func ensureDir(path string) error {
+	return os.MkdirAll(path, 0755)
+}
+
+func loadChain(cfg Config) ([]Block, error) {
+	if err := ensureDir(cfg.DataDir); err != nil {
+		return nil, err
+	}
+
+	fp := chainPath(cfg)
+	_, err := os.Stat(fp)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return []Block{genesis()}, nil
@@ -89,11 +118,10 @@ func loadChain() ([]Block, error) {
 		return nil, err
 	}
 
-	b, err := os.ReadFile(chainFile)
+	b, err := os.ReadFile(fp)
 	if err != nil {
 		return nil, err
 	}
-
 	if strings.TrimSpace(string(b)) == "" {
 		return []Block{genesis()}, nil
 	}
@@ -108,12 +136,15 @@ func loadChain() ([]Block, error) {
 	return chain, nil
 }
 
-func saveChain(chain []Block) error {
+func saveChain(cfg Config, chain []Block) error {
+	if err := ensureDir(cfg.DataDir); err != nil {
+		return err
+	}
 	b, err := json.MarshalIndent(chain, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(chainFile, b, 0644)
+	return os.WriteFile(chainPath(cfg), b, 0644)
 }
 
 func head8(s string) string {
@@ -134,6 +165,7 @@ type PageData struct {
 	Blocks      []Block
 	Count       int
 	NowJST      string
+	DataFile    string
 }
 
 var tpl = template.Must(
@@ -167,6 +199,7 @@ var tpl = template.Must(
     <h1>StudyChain（学習ログ）</h1>
     <div class="muted">現在時刻(JST): {{.NowJST}} / ブロック数: {{.Count}}（genesis含む）</div>
   </div>
+  <div class="muted">保存先: <code>{{.DataFile}}</code></div>
 
   <div class="card">
     <h2>ログを追加</h2>
@@ -226,10 +259,12 @@ hash: {{printShort .Hash}}
 )
 
 func main() {
+	cfg := loadConfig()
+
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		chain, err := loadChain()
+		chain, err := loadChain(cfg)
 		if err != nil {
 			http.Error(w, "load error: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -242,6 +277,7 @@ func main() {
 			Blocks:      chain,
 			Count:       len(chain),
 			NowJST:      nowJST(),
+			DataFile:    chainPath(cfg),
 		}
 		if vErr != nil {
 			data.VerifyError = vErr.Error()
@@ -276,23 +312,21 @@ func main() {
 			return
 		}
 
-		chain, err := loadChain()
+		chain, err := loadChain(cfg)
 		if err != nil {
 			http.Error(w, "load error: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 
-		// JSTの日付でログを残す（表示・運用が分かりやすい）
 		jst := time.FixedZone("JST", 9*60*60)
 		date := time.Now().In(jst).Format("2006-01-02")
-
 		data := fmt.Sprintf("date=%s; subject=%s; minutes=%d; note=%s", date, subject, minutes, note)
 
 		prev := chain[len(chain)-1]
 		nb := newBlock(prev, data)
 		chain = append(chain, nb)
 
-		if err := saveChain(chain); err != nil {
+		if err := saveChain(cfg, chain); err != nil {
 			http.Error(w, "save error: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -308,8 +342,8 @@ func main() {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
 
-	addr := ":8080"
-	fmt.Println("StudyChain server running at http://localhost" + addr)
+	addr := ":" + cfg.Port
+	fmt.Println("StudyChain server running on port", cfg.Port)
 	if err := http.ListenAndServe(addr, mux); err != nil {
 		fmt.Println("server error:", err)
 	}
